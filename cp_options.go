@@ -191,3 +191,12 @@ var E_HttpMethod = &protoimpl.ExtensionInfo{
 	Tag:           "varint,50036,opt,name=http_method,enum=cp.HttpMethod",
 	Filename:      OptionsProtoPath,
 }
+
+var E_GoUnvalidated = &protoimpl.ExtensionInfo{
+	ExtendedType:  (*descriptorpb.MethodOptions)(nil),
+	ExtensionType: (*bool)(nil),
+	Field:         50037,
+	Name:          "cp.go_unvalidated",
+	Tag:           "varint,50037,opt,name=go_unvalidated",
+	Filename:      OptionsProtoPath,
+}

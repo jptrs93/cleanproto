@@ -40,6 +40,7 @@ var E_Compression = cp.E_Compression
 var E_Url = cp.E_Url
 var E_MultipartResponse = cp.E_MultipartResponse
 var E_HttpMethod = cp.E_HttpMethod
+var E_GoUnvalidated = cp.E_GoUnvalidated
 
 func goTypeFromFieldOptions(field protoreflect.FieldDescriptor) (string, error) {
 	opts, ok := field.Options().(*descriptorpb.FieldOptions)
@@ -221,6 +222,22 @@ func goCustomFromMethodOptions(method protoreflect.MethodDescriptor) (bool, erro
 		return false, nil
 	}
 	val := proto.GetExtension(opts, E_GoCustom)
+	b, ok := val.(bool)
+	if !ok {
+		return false, nil
+	}
+	return b, nil
+}
+
+func goUnvalidatedFromMethodOptions(method protoreflect.MethodDescriptor) (bool, error) {
+	opts, ok := method.Options().(*descriptorpb.MethodOptions)
+	if !ok || opts == nil {
+		return false, nil
+	}
+	if !proto.HasExtension(opts, E_GoUnvalidated) {
+		return false, nil
+	}
+	val := proto.GetExtension(opts, E_GoUnvalidated)
 	b, ok := val.(bool)
 	if !ok {
 		return false, nil

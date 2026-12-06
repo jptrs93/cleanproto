@@ -4,6 +4,8 @@ A minimal proto3 generator that generates clean, fast, readable code, supporting
 
 Currently supports Go, JavaScript, and TypeScript.
 
+Go models use `Maybe[T]` for explicit presence, value slices/maps for messages, and named pointer-based choice structs for oneofs; JavaScript and TypeScript represent a oneof as a nested object holding the one selected alternative. This changes the generated Go API; see [the mapping and migration guide](MIGRATION.md) for the Go, JS, and TS oneof shapes.
+
 | Language | Models | Client stubs | Server stubs | Server-streaming RPC | Client-streaming RPC | Bidi-streaming RPC |
 | --- | --- | --- | --- | --- | --- | --- |
 | Go | Yes | Yes | Yes | Yes | Yes | Yes |
@@ -45,7 +47,7 @@ Positional args: one or more `.proto` files to generate.
    google.protobuf.Timestamp timestamp = 1 [(cp.js_type) = "Date", (cp.go_type) = "time.Time"];
 ```
 
-This generates models where the `timestamp` field has the type `Date` and `time.Time` in JavaScript and Go respectively.
+This generates `Date` in JavaScript and `Maybe[time.Time]` in Go, preserving the protobuf message's presence.
 
 #### Go
 
@@ -61,24 +63,29 @@ This generates models where the `timestamp` field has the type `Date` and `time.
 | Native type option | Supported wire types |
 | --- | --- |
 | `cp.js_type = "Date"` | `google.protobuf.Timestamp`, `int32`, `int64` |
-| `cp.js_type = "number"` | `int32`, `int64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
-| `cp.js_type = "bigint"` | `int32`, `int64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
+| `cp.js_type = "number"` | `int32`, `int64`, `uint64`, `sint64`, `fixed64`, `sfixed64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
+| `cp.js_type = "bigint"` | `int32`, `int64`, `uint64`, `sint64`, `fixed64`, `sfixed64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
 
 #### TypeScript
 
 | Native type option | Supported wire types |
 | --- | --- |
 | `cp.ts_type = "Date"` | `google.protobuf.Timestamp`, `int32`, `int64` |
-| `cp.ts_type = "number"` | `int32`, `int64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
-| `cp.ts_type = "bigint"` | `int32`, `int64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
+| `cp.ts_type = "number"` | `int32`, `int64`, `uint64`, `sint64`, `fixed64`, `sfixed64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
+| `cp.ts_type = "bigint"` | `int32`, `int64`, `uint64`, `sint64`, `fixed64`, `sfixed64`, `google.protobuf.Timestamp`, `google.protobuf.Duration` |
 
 > [!NOTE]
 > Native type conversion is standardized and may lose precision when the proto wire type is less precise than the selected native type. For example, if the native JavaScript type is `Date` but the wire type is `int32`, then values are converted to and from epoch seconds to fit `int32` precision. With `int64`, `Date`/`time.Time` values are converted to and from epoch milliseconds.
+>
+> A 64-bit integer field (`int64`, `uint64`, `sint64`, `fixed64`, `sfixed64`, including repeated fields and map values) is a `bigint` in JavaScript and TypeScript unless `cp.js_type = "number"` or `cp.ts_type = "number"` is set. A field represented as a `number` is guarded by `Number.MAX_SAFE_INTEGER`: encoding throws when the value is outside the safe integer range, and decoding throws when the wire value does not fit, instead of silently losing precision. Map values take no option and stay `bigint`.
 
 ### Additional options
 
 | Option | Effect |
 | --- | --- |
+| `cp.go_value = true` | Represent a singular message as a value, materializing absent input as its zero value. |
+| `cp.go_slice_ptr = true` | Use pointer elements for repeated messages; the default is `[]T`. |
+| `(buf.validate.oneof).required = true` | Generate a mandatory choice value and validate exactly one selected alternative. |
 | `cp.go_encode = false` | Keep the field in generated Go models, but skip writing it during Go encoding. |
 | `cp.go_ignore = true` | Omit the field completely from generated Go models and their encode/decoding. |
 | `cp.js_encode = false` | Keep the field in generated JavaScript models, but skip writing it during JS encoding. |
@@ -89,6 +96,7 @@ This generates models where the `timestamp` field has the type `Date` and `time.
 | `cp.compression = COMPRESSION_MODE_ALWAYS` | Always attempt gzip response compression for this RPC when the client accepts it, even if global `MinSize` would skip it. For server-streaming RPCs, this is the only mode that enables gzip. |
 | `cp.compression = COMPRESSION_MODE_NEVER` | Never gzip responses for this RPC. When omitted, the default is `COMPRESSION_MODE_AUTO`, which uses the global mux compression config. |
 | `cp.multipart_response = true` | Send the response message's fields as a sequence of independently decodable parts, one frame each, flushed after each, so the first part reaches the client before the later ones are computed. See [Multipart responses](#multipart-responses). |
+| `cp.go_unvalidated = true` | Hand the decoded request of this RPC to the Go handler without running its generated `Validate()`. The handler is then responsible for validating the request. |
 
 
 
@@ -127,67 +135,26 @@ cleanproto \
 ```
 
 <details>
-<summary>Show Go output</summary>
+<summary>Show Go model and usage</summary>
 
 ```go
-package demo
-
-import (
-	"github.com/google/uuid"
-	"time"
-)
-
 type AuditEvent struct {
-	OccurredAt time.Time
-	Timeout    time.Duration
-	RequestID  uuid.UUID
-	ActorID    int64
-	SyncedAt   time.Time
+    OccurredAt time.Time
+    Timeout    Maybe[time.Duration]
+    RequestID  uuid.UUID
+    ActorID    int64
+    SyncedAt   Maybe[time.Time]
+    // Private unknown-field storage omitted.
 }
 
-func (m *AuditEvent) Encode() []byte {
-	var b []byte
-	b = AppendInt64FromTime(b, m.OccurredAt, 1)
-	b = AppendDurationFromDuration(b, m.Timeout, 2)
-	b = AppendBytesFromUUID(b, m.RequestID, 3)
-	b = AppendInt64Field(b, m.ActorID, 4)
-	if !m.SyncedAt.IsZero() {
-		b = AppendBytesField(b, EncodeTimestamp(m.SyncedAt), 5)
-	}
-	return b
-}
-
-func DecodeAuditEvent(b []byte) (*AuditEvent, error) {
-	var m AuditEvent
-	var num Number
-	var typ Type
-	var err error
-	for len(b) > 0 {
-		b, num, typ, err = ConsumeTag(b)
-		if err != nil {
-			return nil, err
-		}
-		switch num {
-		case 1:
-			b, m.OccurredAt, err = ConsumeTimeFromInt64(b, typ)
-		case 2:
-			b, m.Timeout, err = ConsumeDurationFromDuration(b, typ)
-		case 3:
-			b, m.RequestID, err = ConsumeUUIDFromBytes(b, typ)
-		case 4:
-			b, m.ActorID, err = ConsumeVarInt64(b, typ)
-		case 5:
-			b, m.SyncedAt, err = ConsumeTimeFromTimestamp(b, typ)
-		default:
-			b, err = SkipFieldValue(b, num, typ)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	return &m, nil
-}
+m := AuditEvent{Timeout: Maybe[time.Duration]{Value: 0, Present: true}}
+b, err := m.EncodeChecked()
+// Handle err, then send b. DecodeAuditEvent(b) restores Timeout as present.
 ```
+
+Generated codecs retain unknown fields, preserve present zero values, and expose
+`Validate`, `EncodeChecked`, and the panicking convenience method `Encode`.
+See [the complete Go mapping](MIGRATION.md) for presence and choice semantics.
 
 </details>
 
@@ -197,7 +164,7 @@ func DecodeAuditEvent(b []byte) (*AuditEvent, error) {
 ```js
 /**
  * @typedef {Object} AuditEvent
- * @property {number} occurredAt
+ * @property {bigint} occurredAt
  * @property {bigint} timeout
  * @property {Uint8Array} requestId
  * @property {bigint} actorId
@@ -212,8 +179,8 @@ func DecodeAuditEvent(b []byte) (*AuditEvent, error) {
 import { Reader, Writer } from './runtime.js';
 
 export function writeAuditEvent(message, writer) {
-    if (message.occurredAt !== undefined && message.occurredAt !== null && message.occurredAt !== 0) {
-        writer.uint32(tag(1, WIRE.VARINT)).int64(message.occurredAt);
+    if (message.occurredAt !== undefined && message.occurredAt !== null && message.occurredAt !== 0n) {
+        writer.uint32(tag(1, WIRE.VARINT)).int64(message.occurredAt.toString());
     }
     if (message.timeout !== undefined && message.timeout !== null && message.timeout !== 0n) {
         writer.uint32(tag(2, WIRE.LDELIM)).fork();
@@ -241,12 +208,12 @@ export function encodeAuditEvent(message) {
 
 function decodeAuditEventMessage(reader, length) {
     const end = length === undefined ? reader.len : reader.pos + length;
-    const message = {occurredAt: 0, timeout: 0n, requestId: new Uint8Array(0), actorId: 0n, syncedAt: 0 };
+    const message = {occurredAt: 0n, timeout: 0n, requestId: new Uint8Array(0), actorId: 0n, syncedAt: 0 };
     while (reader.pos < end) {
         const tag = reader.uint32();
         switch (tag >>> 3) {
             case 1: {
-                message.occurredAt = readInt64(reader, "int64");
+                message.occurredAt = readInt64BigInt(reader, "int64");
                 break;
             }
             case 2: {
@@ -602,6 +569,7 @@ func main() {
 
 - `cp.Empty` from `options.proto` is the special empty message type; when used as a request or response it becomes no request body or no response body in the generated server/client surface.
 - `cp.go_custom = true` switches a Go handler into custom mode so the generated interface method receives `*http.Request` and `http.ResponseWriter` directly, while still optionally decoding the protobuf request first. It is required for wildcard and `HTTP_METHOD_ANY` routes, see [Custom routes and wildcards](#custom-routes-and-wildcards).
+- `cp.go_unvalidated = true` makes the generated Go mux pass the decoded request of that RPC to the handler without calling its generated `Validate()`, and the generated Go client send it without validating it. The handler is then responsible for validating the request. Responses are validated as usual, and the option applies to unary, `cp.go_custom`, streaming and multipart RPCs alike.
 - `VerifyAuthFunc` now receives `http.ResponseWriter` in addition to the request and policy, so auth code can attach it to a custom auth context or perform lower-level HTTP integration when needed.
 - `MuxConfig.PostAuthMiddlewares` runs after `VerifyAuthFunc` succeeds and receives the authenticated context type, making it a good place for user-scoped rate limits and other auth-aware transport hooks.
 - Generated Go muxes can gzip responses through `MuxConfig.Compression`. `CompressionOptions.MinSize` defaults to disabled when omitted, and `CompressionOptions.Level` defaults to `gzip.DefaultCompression`.
@@ -881,8 +849,8 @@ export class Capi {
 </details>
 
 ## Notes
-- Unknown fields are ignored on decode.
-- `oneof` not supported.
+- Go retains unknown fields on ordinary messages; native conversions and map-entry envelopes have the limits described in [the migration guide](MIGRATION.md). JS/TS still skip unknown fields.
+- Go, JS, and TS support named oneofs without automatic flattening: Go as a pointer-based choice struct, JS/TS as a `<Message><Oneof>Oneof` object with exactly one alternative property set.
 - `cp.<lang>_ignore = true` takes precedence over `cp.<lang>_encode = false` for that language, since ignored fields are omitted entirely.
 
 ## Todo

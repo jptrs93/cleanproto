@@ -430,3 +430,95 @@ service DemoService {
 		}
 	}
 }
+
+func TestParseNativeNumberTypesOn64BitKinds(t *testing.T) {
+	for _, kind := range []string{"uint64", "sint64", "fixed64", "sfixed64"} {
+		src := `syntax = "proto3";
+package demo;
+import "options.proto";
+option go_package = "demo";
+message Wide {
+  ` + kind + ` number = 1 [(cp.js_type) = "number", (cp.ts_type) = "number"];
+  ` + kind + ` big = 2 [(cp.js_type) = "bigint", (cp.ts_type) = "bigint"];
+  repeated ` + kind + ` numbers = 3 [(cp.js_type) = "number", (cp.ts_type) = "number"];
+}
+`
+		if err := parseTestProto(t, src); err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+	}
+	for _, field := range []string{
+		`uint64 value = 1 [(cp.js_type) = "Date"];`,
+		`uint64 value = 1 [(cp.ts_type) = "Date"];`,
+		`uint64 value = 1 [(cp.js_type) = "LocalDate"];`,
+		`uint32 value = 1 [(cp.js_type) = "number"];`,
+	} {
+		src := `syntax = "proto3";
+package demo;
+import "options.proto";
+option go_package = "demo";
+message Wide {
+  ` + field + `
+}
+`
+		err := parseTestProto(t, src)
+		if err == nil || !strings.Contains(err.Error(), "unsupported cp.") {
+			t.Fatalf("%s: expected unsupported native type error, got %v", field, err)
+		}
+	}
+}
+
+func TestParseGoUnvalidatedFromMethodOptions(t *testing.T) {
+	const protoSource = `syntax = "proto3";
+
+package demo;
+
+import "options.proto";
+
+option go_package = "demo";
+
+message Req {
+  string id = 1;
+}
+
+service DemoService {
+	 rpc PostPlainV1(Req) returns (cp.Empty);
+	 rpc PostUncheckedV1(Req) returns (cp.Empty) {
+	   option (cp.go_unvalidated) = true;
+	 }
+	 rpc PostCustomV1(Req) returns (cp.Empty) {
+	   option (cp.go_custom) = true;
+	   option (cp.go_unvalidated) = false;
+	 }
+}
+`
+
+	dir := t.TempDir()
+	protoPath := filepath.Join(dir, "demo.proto")
+	if err := os.WriteFile(protoPath, []byte(protoSource), 0o644); err != nil {
+		t.Fatalf("write proto: %v", err)
+	}
+	optionsPath := filepath.Join(dir, "options.proto")
+	if err := os.WriteFile(optionsPath, []byte(optionsProtoSource), 0o644); err != nil {
+		t.Fatalf("write options proto: %v", err)
+	}
+
+	p := Parser{ImportPaths: []string{dir}}
+	files, err := p.Parse(context.Background(), []string{"demo.proto"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	methods := files[0].Services[0].Methods
+	if len(methods) != 3 {
+		t.Fatalf("expected 3 methods, got %d", len(methods))
+	}
+	if methods[0].GoUnvalidated {
+		t.Fatalf("expected PostPlainV1 to default to a validated request")
+	}
+	if !methods[1].GoUnvalidated {
+		t.Fatalf("expected PostUncheckedV1 to be unvalidated")
+	}
+	if methods[2].GoUnvalidated || !methods[2].GoCustom {
+		t.Fatalf("expected PostCustomV1 to be custom and validated, got %+v", methods[2])
+	}
+}

@@ -22,6 +22,9 @@ func (g Generator) Name() string {
 }
 
 func (g Generator) Generate(files []ir.File, options generate.Options) ([]generate.OutputFile, error) {
+	if options.TsOut == "" {
+		return nil, nil
+	}
 	tmpl, err := template.ParseFS(templates.FS, "ts_file.tmpl")
 	if err != nil {
 		return nil, err
@@ -444,6 +447,13 @@ func buildTSFileData(file ir.File, msgIndex map[string]ir.Message) (tsFileData, 
 	for _, msg := range file.Messages {
 		msgForTS := msg
 		msgForTS.Fields = tsVisibleFields(msg.Fields)
+		for _, name := range messageOneofs(msgForTS) {
+			typedef, err := buildTSOneofTypeDecl(msgForTS, name, msgIndex)
+			if err != nil {
+				return tsFileData{}, err
+			}
+			data.TypeDecls = append(data.TypeDecls, typedef)
+		}
 		typedef, err := buildTSTypeDecl(msgForTS, msgIndex)
 		if err != nil {
 			return tsFileData{}, err
@@ -464,7 +474,7 @@ func buildTSFileData(file ir.File, msgIndex map[string]ir.Message) (tsFileData, 
 		}
 		for _, field := range msgForTS.Fields {
 			effType := tsEffectiveType(field)
-			if effType == "bigint" && (field.Kind == ir.KindInt64 || field.IsTimestamp || field.IsDuration) {
+			if effType == "bigint" && (isTSReadInt64(field) || field.IsTimestamp || field.IsDuration) {
 				data.NeedsReadInt64BigInt = true
 			}
 			if effType != "" && field.IsTimestamp {
@@ -492,7 +502,23 @@ func buildTSTypeDecl(msg ir.Message, msgIndex map[string]ir.Message) (string, er
 	b.WriteString("export interface ")
 	b.WriteString(msg.Name)
 	b.WriteString(" {\n")
+	seen := map[string]bool{}
 	for _, field := range msg.Fields {
+		if field.OneofName != "" {
+			if seen[field.OneofName] {
+				continue
+			}
+			seen[field.OneofName] = true
+			b.WriteString("  ")
+			b.WriteString(oneofProp(field.OneofName))
+			if !oneofRequired(msg, field.OneofName) {
+				b.WriteString("?")
+			}
+			b.WriteString(": ")
+			b.WriteString(oneofType(msg, field.OneofName))
+			b.WriteString(";\n")
+			continue
+		}
 		typeName, err := tsTypeForDecl(field, msgIndex)
 		if err != nil {
 			return "", err
@@ -507,6 +533,113 @@ func buildTSTypeDecl(msg ir.Message, msgIndex map[string]ir.Message) (string, er
 		b.WriteString(";\n")
 	}
 	b.WriteString("}")
+	return b.String(), nil
+}
+
+func buildTSOneofTypeDecl(msg ir.Message, name string, msgIndex map[string]ir.Message) (string, error) {
+	var b strings.Builder
+	b.WriteString("export interface ")
+	b.WriteString(oneofType(msg, name))
+	b.WriteString(" {\n")
+	for _, field := range oneofFields(msg, name) {
+		typeName, err := tsTypeForDecl(field, msgIndex)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString("  ")
+		b.WriteString(field.Name)
+		b.WriteString("?: ")
+		b.WriteString(typeName)
+		b.WriteString(";\n")
+	}
+	b.WriteString("}")
+	return b.String(), nil
+}
+
+func oneofType(msg ir.Message, name string) string { return msg.Name + ir.GoName(name) + "Oneof" }
+
+func oneofProp(name string) string { return ir.JsName(name) }
+
+func oneofRequired(msg ir.Message, name string) bool {
+	for _, g := range msg.Oneofs {
+		if g.Name == name {
+			return g.Required
+		}
+	}
+	return false
+}
+
+func messageOneofs(msg ir.Message) []string {
+	var names []string
+	seen := map[string]bool{}
+	for _, field := range msg.Fields {
+		if field.OneofName == "" || seen[field.OneofName] {
+			continue
+		}
+		seen[field.OneofName] = true
+		names = append(names, field.OneofName)
+	}
+	return names
+}
+
+func oneofFields(msg ir.Message, name string) []ir.Field {
+	var fields []ir.Field
+	for _, field := range msg.Fields {
+		if field.OneofName == name {
+			fields = append(fields, field)
+		}
+	}
+	return fields
+}
+
+func buildTSOneofWrite(msg ir.Message, name string, msgIndex map[string]ir.Message) (string, error) {
+	var fields []ir.Field
+	for _, field := range oneofFields(msg, name) {
+		if field.TsEncode {
+			fields = append(fields, field)
+		}
+	}
+	if len(fields) == 0 {
+		return "", nil
+	}
+	prop := "message." + oneofProp(name)
+	label := msg.Name + "." + oneofProp(name)
+	required := oneofRequired(msg, name)
+	var b strings.Builder
+	fmt.Fprintf(&b, "    if (%s !== undefined && %s !== null) {\n", prop, prop)
+	b.WriteString("        const selected = [")
+	for i, field := range fields {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(prop + "." + field.Name)
+	}
+	b.WriteString("].filter((v) => v !== undefined && v !== null).length;\n")
+	if required {
+		b.WriteString("        if (selected !== 1) {\n")
+		fmt.Fprintf(&b, "            throw new Error(\"%s: expected exactly one alternative, got \" + selected);\n", label)
+	} else {
+		b.WriteString("        if (selected > 1) {\n")
+		fmt.Fprintf(&b, "            throw new Error(\"%s: expected at most one alternative, got \" + selected);\n", label)
+	}
+	b.WriteString("        }\n")
+	for _, field := range fields {
+		alt := prop + "." + field.Name
+		fmt.Fprintf(&b, "        if (%s !== undefined && %s !== null) {\n", alt, alt)
+		lines, err := tsEncodeField(field, msgIndex, alt, "            ")
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(lines)
+		b.WriteString("        }\n")
+	}
+	b.WriteString("    }")
+	if required {
+		b.WriteString(" else {\n")
+		fmt.Fprintf(&b, "        throw new Error(\"%s: expected exactly one alternative, got none\");\n", label)
+		b.WriteString("    }")
+	}
+	b.WriteString("\n")
 	return b.String(), nil
 }
 
@@ -537,6 +670,7 @@ func buildWriteFunc(msg ir.Message, msgIndex map[string]ir.Message) (string, boo
 	needsTimestamp := false
 	needsDuration := false
 	fmt.Fprintf(&b, "export function write%s(message: %s, writer: PBWriter): void {\n", msg.Name, msg.Name)
+	writtenOneofs := map[string]bool{}
 	for _, field := range msg.Fields {
 		if !field.TsEncode {
 			continue
@@ -547,6 +681,18 @@ func buildWriteFunc(msg ir.Message, msgIndex map[string]ir.Message) (string, boo
 		}
 		if field.IsDuration {
 			needsDuration = true
+		}
+		if field.OneofName != "" {
+			if writtenOneofs[field.OneofName] {
+				continue
+			}
+			writtenOneofs[field.OneofName] = true
+			lines, err := buildTSOneofWrite(msg, field.OneofName, msgIndex)
+			if err != nil {
+				return "", false, false, false, err
+			}
+			b.WriteString(lines)
+			continue
 		}
 		if field.IsMap {
 			b.WriteString("    if (message.")
@@ -675,9 +821,25 @@ func buildDecodeMessageFunc(msg ir.Message, msgIndex map[string]ir.Message) (str
 	b.WriteString("    const message: ")
 	b.WriteString(msg.Name)
 	b.WriteString(" = {")
-	for i, field := range msg.Fields {
-		if i > 0 {
+	seenOneofs := map[string]bool{}
+	first := true
+	for _, field := range msg.Fields {
+		if field.OneofName != "" && seenOneofs[field.OneofName] {
+			continue
+		}
+		if !first {
 			b.WriteString(", ")
+		}
+		first = false
+		if field.OneofName != "" {
+			seenOneofs[field.OneofName] = true
+			b.WriteString(oneofProp(field.OneofName))
+			if oneofRequired(msg, field.OneofName) {
+				b.WriteString(": {}")
+			} else {
+				b.WriteString(": undefined")
+			}
+			continue
 		}
 		b.WriteString(field.Name)
 		b.WriteString(": ")
@@ -691,7 +853,16 @@ func buildDecodeMessageFunc(msg ir.Message, msgIndex map[string]ir.Message) (str
 		b.WriteString("            case ")
 		b.WriteString(fmt.Sprintf("%d", field.Number))
 		b.WriteString(": {\n")
-		lines, usesReadInt64, usesTimestamp, err := tsDecodeField(field, msgIndex, "message")
+		var lines string
+		var usesReadInt64, usesTimestamp bool
+		var err error
+		if field.OneofName != "" {
+			var expr string
+			expr, usesReadInt64, usesTimestamp, err = tsDecodeValueExpr(field, msgIndex)
+			lines = "                message." + oneofProp(field.OneofName) + " = { " + field.Name + ": " + expr + " };\n"
+		} else {
+			lines, usesReadInt64, usesTimestamp, err = tsDecodeField(field, msgIndex, "message")
+		}
 		if err != nil {
 			return "", false, false, false, err
 		}
@@ -967,31 +1138,38 @@ func tsDecodeField(field ir.Field, msgIndex map[string]ir.Message, target string
 		fmt.Fprintf(&b, "                %s.push(reader.%s());\n", fieldName, jsReaderMethod(field.Kind))
 		return b.String(), false, false, nil
 	}
+	expr, needsReadInt64, needsTimestamp, err := tsDecodeValueExpr(field, msgIndex)
+	if err != nil {
+		return "", false, false, err
+	}
+	fmt.Fprintf(&b, "                %s = %s;\n", fieldName, expr)
+	return b.String(), needsReadInt64, needsTimestamp, nil
+}
+
+func tsDecodeValueExpr(field ir.Field, msgIndex map[string]ir.Message) (string, bool, bool, error) {
+	if effType := tsEffectiveType(field); effType != "" {
+		nativeField := field
+		nativeField.TSType = effType
+		expr, needsReadInt64, err := tsDecodeNativeExpr(nativeField)
+		return expr, needsReadInt64, false, err
+	}
 	if field.IsTimestamp {
-		lines, needsReadInt64 := tsDecodeTimestampSingle(fieldName, field)
-		b.WriteString(lines)
-		return b.String(), needsReadInt64, true, nil
+		return "decodeTimestampMessage(reader, reader.uint32())", true, true, nil
 	}
 	if field.IsDuration {
-		lines, needsReadInt64 := tsDecodeDurationSingle(fieldName)
-		b.WriteString(lines)
-		return b.String(), needsReadInt64, false, nil
+		return "decodeDurationMessage(reader, reader.uint32())", true, false, nil
 	}
-
 	if field.Kind == ir.KindMessage {
 		msg, ok := msgIndex[field.MessageFullName]
 		if !ok {
 			return "", false, false, fmt.Errorf("unknown message type: %s", field.MessageFullName)
 		}
-		fmt.Fprintf(&b, "                %s = decode%sMessage(reader, reader.uint32());\n", fieldName, msg.Name)
-		return b.String(), false, false, nil
+		return "decode" + msg.Name + "Message(reader, reader.uint32())", false, false, nil
 	}
 	if isTSReadInt64(field) {
-		fmt.Fprintf(&b, "                %s = readInt64(reader, \"%s\");\n", fieldName, jsReaderMethod(field.Kind))
-		return b.String(), true, false, nil
+		return "readInt64(reader, \"" + jsReaderMethod(field.Kind) + "\")", true, false, nil
 	}
-	fmt.Fprintf(&b, "                %s = reader.%s();\n", fieldName, jsReaderMethod(field.Kind))
-	return b.String(), false, false, nil
+	return "reader." + jsReaderMethod(field.Kind) + "()", false, false, nil
 }
 
 func tsEncodeNativeField(field ir.Field, name, indent string) (string, error) {
@@ -1010,12 +1188,12 @@ func tsEncodeNativeField(field ir.Field, name, indent string) (string, error) {
 			fmt.Fprintf(&b, "%swriter.ldelim();\n", indent)
 			return b.String(), nil
 		}
-		switch field.Kind {
-		case ir.KindInt32:
+		if field.Kind == ir.KindInt32 {
 			fmt.Fprintf(&b, "%swriter.uint32(tag(%d, WIRE.VARINT)).int32(Math.trunc(%s));\n", indent, field.Number, name)
 			return b.String(), nil
-		case ir.KindInt64:
-			fmt.Fprintf(&b, "%swriter.uint32(tag(%d, WIRE.VARINT)).int64(Math.trunc(%s));\n", indent, field.Number, name)
+		}
+		if isTSReadInt64(field) {
+			fmt.Fprintf(&b, "%swriter.uint32(tag(%d, %s)).%s(Math.trunc(%s));\n", indent, field.Number, jsWireType(field.Kind), jsWriterMethod(field.Kind), name)
 			return b.String(), nil
 		}
 	case "bigint":
@@ -1031,12 +1209,12 @@ func tsEncodeNativeField(field ir.Field, name, indent string) (string, error) {
 			fmt.Fprintf(&b, "%swriter.ldelim();\n", indent)
 			return b.String(), nil
 		}
-		switch field.Kind {
-		case ir.KindInt32:
+		if field.Kind == ir.KindInt32 {
 			fmt.Fprintf(&b, "%swriter.uint32(tag(%d, WIRE.VARINT)).int32(Number(%s));\n", indent, field.Number, name)
 			return b.String(), nil
-		case ir.KindInt64:
-			fmt.Fprintf(&b, "%swriter.uint32(tag(%d, WIRE.VARINT)).int64(%s.toString());\n", indent, field.Number, name)
+		}
+		if isTSReadInt64(field) {
+			fmt.Fprintf(&b, "%swriter.uint32(tag(%d, %s)).%s(%s.toString());\n", indent, field.Number, jsWireType(field.Kind), jsWriterMethod(field.Kind), name)
 			return b.String(), nil
 		}
 	case "Date":
@@ -1059,115 +1237,63 @@ func tsEncodeNativeField(field ir.Field, name, indent string) (string, error) {
 }
 
 func tsDecodeNativeField(field ir.Field, fieldName string) (string, bool, error) {
-	var b strings.Builder
-	if field.IsRepeated {
-		if field.Kind == ir.KindInt64 {
-			if field.IsPacked {
-				b.WriteString("                const end2 = reader.uint32() + reader.pos;\n")
-				b.WriteString("                while (reader.pos < end2) {\n")
-				if field.TSType == "bigint" {
-					b.WriteString("                    ")
-					b.WriteString(fieldName)
-					b.WriteString(".push(readInt64BigInt(reader, \"int64\"));\n")
-				} else if field.TSType == "Date" {
-					b.WriteString("                    ")
-					b.WriteString(fieldName)
-					b.WriteString(".push(new Date(readInt64(reader, \"int64\")));\n")
-				} else {
-					b.WriteString("                    ")
-					b.WriteString(fieldName)
-					b.WriteString(".push(readInt64(reader, \"int64\"));\n")
-				}
-				b.WriteString("                }\n")
-				return b.String(), true, nil
-			}
-			if field.TSType == "bigint" {
-				b.WriteString("                ")
-				b.WriteString(fieldName)
-				b.WriteString(".push(readInt64BigInt(reader, \"int64\"));\n")
-			} else if field.TSType == "Date" {
-				b.WriteString("                ")
-				b.WriteString(fieldName)
-				b.WriteString(".push(new Date(readInt64(reader, \"int64\")));\n")
-			} else {
-				b.WriteString("                ")
-				b.WriteString(fieldName)
-				b.WriteString(".push(readInt64(reader, \"int64\"));\n")
-			}
-			return b.String(), true, nil
-		}
-		if field.IsTimestamp {
-			b.WriteString("                ")
-			b.WriteString(fieldName)
-			if field.TSType == "bigint" {
-				b.WriteString(".push(decodeTimestampBigIntMessage(reader, reader.uint32()));\n")
-				return b.String(), true, nil
-			}
-			if field.TSType == "Date" {
-				b.WriteString(".push(decodeTimestampMessage(reader, reader.uint32()));\n")
-				return b.String(), true, nil
-			}
-			b.WriteString(".push(decodeTimestampMillisMessage(reader, reader.uint32()));\n")
-			return b.String(), true, nil
-		}
-		if field.IsDuration {
-			b.WriteString("                ")
-			b.WriteString(fieldName)
-			if field.TSType == "bigint" {
-				b.WriteString(".push(decodeDurationBigIntMessage(reader, reader.uint32()));\n")
-				return b.String(), true, nil
-			}
-			b.WriteString(".push(decodeDurationMessage(reader, reader.uint32()));\n")
-			return b.String(), true, nil
-		}
-		if field.Kind == ir.KindInt32 {
-			b.WriteString("                ")
-			b.WriteString(fieldName)
-			if field.TSType == "bigint" {
-				b.WriteString(".push(BigInt(reader.int32()));\n")
-			} else if field.TSType == "Date" {
-				b.WriteString(".push(new Date(reader.int32() * 1000));\n")
-			} else {
-				b.WriteString(".push(reader.int32());\n")
-			}
-			return b.String(), false, nil
-		}
+	expr, needsReadInt64, err := tsDecodeNativeExpr(field)
+	if err != nil {
+		return "", false, err
 	}
+	if field.IsRepeated {
+		if field.IsPacked && isTSReadInt64(field) {
+			var b strings.Builder
+			b.WriteString("                const end2 = reader.uint32() + reader.pos;\n")
+			b.WriteString("                while (reader.pos < end2) {\n")
+			b.WriteString("                    " + fieldName + ".push(" + expr + ");\n")
+			b.WriteString("                }\n")
+			return b.String(), needsReadInt64, nil
+		}
+		return "                " + fieldName + ".push(" + expr + ");\n", needsReadInt64, nil
+	}
+	return "                " + fieldName + " = " + expr + ";\n", needsReadInt64, nil
+}
 
+func tsDecodeNativeExpr(field ir.Field) (string, bool, error) {
 	if field.IsTimestamp {
-		if field.TSType == "bigint" {
-			return "                " + fieldName + " = decodeTimestampBigIntMessage(reader, reader.uint32());\n", true, nil
+		switch field.TSType {
+		case "bigint":
+			return "decodeTimestampBigIntMessage(reader, reader.uint32())", true, nil
+		case "Date":
+			return "decodeTimestampMessage(reader, reader.uint32())", true, nil
+		default:
+			return "decodeTimestampMillisMessage(reader, reader.uint32())", true, nil
 		}
-		if field.TSType == "Date" {
-			return "                " + fieldName + " = decodeTimestampMessage(reader, reader.uint32());\n", true, nil
-		}
-		return "                " + fieldName + " = decodeTimestampMillisMessage(reader, reader.uint32());\n", true, nil
 	}
 	if field.IsDuration {
 		if field.TSType == "bigint" {
-			return "                " + fieldName + " = decodeDurationBigIntMessage(reader, reader.uint32());\n", true, nil
+			return "decodeDurationBigIntMessage(reader, reader.uint32())", true, nil
 		}
-		return "                " + fieldName + " = decodeDurationMessage(reader, reader.uint32());\n", true, nil
+		return "decodeDurationMessage(reader, reader.uint32())", true, nil
 	}
-	if field.Kind == ir.KindInt64 {
-		if field.TSType == "bigint" {
-			return "                " + fieldName + " = readInt64BigInt(reader, \"int64\");\n", true, nil
+	if isTSReadInt64(field) {
+		method := jsReaderMethod(field.Kind)
+		switch field.TSType {
+		case "bigint":
+			return "readInt64BigInt(reader, \"" + method + "\")", true, nil
+		case "Date":
+			return "new Date(readInt64(reader, \"" + method + "\"))", true, nil
+		default:
+			return "readInt64(reader, \"" + method + "\")", true, nil
 		}
-		if field.TSType == "Date" {
-			return "                " + fieldName + " = new Date(readInt64(reader, \"int64\"));\n", true, nil
-		}
-		return "                " + fieldName + " = readInt64(reader, \"int64\");\n", true, nil
 	}
 	if field.Kind == ir.KindInt32 {
-		if field.TSType == "bigint" {
-			return "                " + fieldName + " = BigInt(reader.int32());\n", false, nil
+		switch field.TSType {
+		case "bigint":
+			return "BigInt(reader.int32())", false, nil
+		case "Date":
+			return "new Date(reader.int32() * 1000)", false, nil
+		default:
+			return "reader.int32()", false, nil
 		}
-		if field.TSType == "Date" {
-			return "                " + fieldName + " = new Date(reader.int32() * 1000);\n", false, nil
-		}
-		return "                " + fieldName + " = reader.int32();\n", false, nil
 	}
-	return "", false, fmt.Errorf("unsupported js native type conversion for field: %s", field.Name)
+	return "", false, fmt.Errorf("unsupported ts native type conversion for field: %s", field.Name)
 }
 
 func isTSReadInt64(field ir.Field) bool {
@@ -1507,27 +1633,11 @@ func tsDecodePackedField(fieldName string, field ir.Field) (string, bool) {
 	return b.String(), needsReadInt64
 }
 
-func tsDecodeTimestampSingle(fieldName string, field ir.Field) (string, bool) {
-	var b strings.Builder
-	b.WriteString("                ")
-	b.WriteString(fieldName)
-	b.WriteString(" = decodeTimestampMessage(reader, reader.uint32());\n")
-	return b.String(), true
-}
-
 func tsDecodeTimestampRepeated(fieldName string, field ir.Field) (string, bool) {
 	var b strings.Builder
 	b.WriteString("                ")
 	b.WriteString(fieldName)
 	b.WriteString(".push(decodeTimestampMessage(reader, reader.uint32()));\n")
-	return b.String(), true
-}
-
-func tsDecodeDurationSingle(fieldName string) (string, bool) {
-	var b strings.Builder
-	b.WriteString("                ")
-	b.WriteString(fieldName)
-	b.WriteString(" = decodeDurationMessage(reader, reader.uint32());\n")
 	return b.String(), true
 }
 

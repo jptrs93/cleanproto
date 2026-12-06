@@ -161,32 +161,32 @@ func TestBuildGoFileDataGoValueMessageField(t *testing.T) {
 	if parent.Fields[0].Type != "Child" {
 		t.Fatalf("expected go_value message field to be Child, got %q", parent.Fields[0].Type)
 	}
-	if parent.Fields[1].Type != "*Child" {
-		t.Fatalf("expected default message field to stay *Child, got %q", parent.Fields[1].Type)
+	if parent.Fields[1].Type != "Maybe[Child]" {
+		t.Fatalf("expected default message field to use Maybe[Child], got %q", parent.Fields[1].Type)
 	}
 	if !child.HasIsZero || !strings.Contains(child.IsZeroExpr, "m.Count == 0") || !strings.Contains(child.IsZeroExpr, "m.Label == \"\"") {
 		t.Fatalf("expected Child IsZero expression for value-message encoding, got has=%v expr=%q", child.HasIsZero, child.IsZeroExpr)
 	}
 	encode := strings.Join(parent.EncodeLines, "\n")
-	if !strings.Contains(encode, "if !m.ValueChild.IsZero() {") {
-		t.Fatalf("expected value message encode to skip zero nested message, got:\n%s", encode)
+	if !strings.Contains(encode, "value := &m.ValueChild") {
+		t.Fatalf("expected value message encode to preserve an empty nested message, got:\n%s", encode)
 	}
-	if !strings.Contains(encode, "b = AppendBytes(b, m.ValueChild.Encode())") {
+	if !strings.Contains(encode, "b = AppendBytes(b, value.encodeUnchecked())") {
 		t.Fatalf("expected value message encode to include non-zero nested message, got:\n%s", encode)
 	}
-	if !strings.Contains(encode, "if m.PointerChild != nil {") {
-		t.Fatalf("expected default message encode to keep pointer nil guard, got:\n%s", encode)
+	if !strings.Contains(encode, "if m.PointerChild.Present {") {
+		t.Fatalf("expected default message encode to check explicit presence, got:\n%s", encode)
 	}
 
 	var decode strings.Builder
 	for _, c := range parent.DecodeCases {
 		decode.WriteString(strings.Join(c.Lines, "\n"))
 	}
-	if !strings.Contains(decode.String(), "m.ValueChild = *item") {
+	if !strings.Contains(decode.String(), "m.ValueChild = *value") {
 		t.Fatalf("expected value message decode to assign decoded value, got:\n%s", decode.String())
 	}
-	if !strings.Contains(decode.String(), "m.PointerChild = item") {
-		t.Fatalf("expected default message decode to keep pointer assignment, got:\n%s", decode.String())
+	if !strings.Contains(decode.String(), "m.PointerChild = Maybe[Child]{Value: *value, Present: true}") {
+		t.Fatalf("expected default message decode to restore explicit presence, got:\n%s", decode.String())
 	}
 }
 
@@ -244,8 +244,8 @@ func TestBuildGoFileDataRepeatedElementsKeepPositions(t *testing.T) {
 	if strings.Contains(encode, "if item.IsZero() {") || strings.Contains(encode, "if item == 0 {") {
 		t.Fatalf("expected repeated timestamp/duration elements to be emitted unconditionally, got:\n%s", encode)
 	}
-	if !strings.Contains(encode, "b = AppendTag(b, 3, BytesType)\nif item == nil {\nb = AppendBytes(b, nil)\ncontinue\n}") {
-		t.Fatalf("expected nil repeated message element to write an empty message in place, got:\n%s", encode)
+	if !strings.Contains(encode, "b = AppendTag(b, 3, BytesType)\nb = AppendBytes(b, item.encodeUnchecked())") {
+		t.Fatalf("expected repeated message values to preserve empty elements, got:\n%s", encode)
 	}
 }
 
@@ -282,7 +282,7 @@ func TestBuildGoFileDataPackageLocalCustomGoType(t *testing.T) {
 	if msg.Fields[0].Type != "StatusCode" {
 		t.Fatalf("expected singular custom field type, got %q", msg.Fields[0].Type)
 	}
-	if msg.Fields[1].Type != "*StatusCode" {
+	if msg.Fields[1].Type != "Maybe[StatusCode]" {
 		t.Fatalf("expected optional custom field type, got %q", msg.Fields[1].Type)
 	}
 	if msg.Fields[2].Type != "[]StatusCode" {
@@ -292,8 +292,8 @@ func TestBuildGoFileDataPackageLocalCustomGoType(t *testing.T) {
 	encode := strings.Join(msg.EncodeLines, "\n")
 	encodeChecks := []string{
 		"b = AppendInt32Field(b, int32(m.Status), 1)",
-		"if m.StatusOpt != nil {",
-		"b = AppendInt32Elem(b, int32(*m.StatusOpt), 2)",
+		"if m.StatusOpt.Present {",
+		"b = AppendInt32Elem(b, int32(*value), 2)",
 		"packed = AppendInt32Compact(packed, int32(item))",
 	}
 	for _, check := range encodeChecks {
@@ -311,7 +311,7 @@ func TestBuildGoFileDataPackageLocalCustomGoType(t *testing.T) {
 		"var raw int32",
 		"m.Status = StatusCode(raw)",
 		"tmp := StatusCode(raw)",
-		"m.StatusOpt = &tmp",
+		"m.StatusOpt = Maybe[StatusCode]{Value: *value, Present: true}",
 		"m.Statuses = append(m.Statuses, StatusCode(raw))",
 	}
 	for _, check := range decodeChecks {
@@ -551,7 +551,7 @@ func TestBuildGoMuxFileEmitsBidiStreamingHandler(t *testing.T) {
 		"respSeq := h.PostLibraryBookLookupV1(authCtx, reqSeq)",
 		"stream := NewStreamWriter(w)",
 		"for resp, yieldErr := range respSeq {",
-		"stream.Write(resp.Encode())",
+		"stream.Write(payload)",
 		"stream.Finish(authCtx, streamErr)",
 		"m.HandleFunc(\"POST /v1/library/book-lookup\"",
 		", true))",
@@ -1040,12 +1040,12 @@ func TestGoGeneratorMovesIsZeroToEncodeFile(t *testing.T) {
 			{
 				Name:     "Child",
 				FullName: "example.Child",
-				Fields: []ir.Field{{Name: "label", Number: 1, Kind: ir.KindString, GoEncode: true}},
+				Fields:   []ir.Field{{Name: "label", Number: 1, Kind: ir.KindString, GoEncode: true}},
 			},
 			{
 				Name:     "Parent",
 				FullName: "example.Parent",
-				Fields: []ir.Field{{Name: "value_child", Number: 1, Kind: ir.KindMessage, MessageFullName: "example.Child", GoEncode: true, GoValue: true}},
+				Fields:   []ir.Field{{Name: "value_child", Number: 1, Kind: ir.KindMessage, MessageFullName: "example.Child", GoEncode: true, GoValue: true}},
 			},
 		},
 	}
@@ -1477,11 +1477,11 @@ func TestBuildGoFileDataOptionalFieldsKeepExplicitZero(t *testing.T) {
 	}
 	encode := strings.Join(data.Messages[0].EncodeLines, "\n")
 	encodeChecks := []string{
-		"b = AppendInt64FieldOpt(b, m.Count, 1)",
-		"b = AppendInt32Elem(b, int32(*m.Status), 2)",
-		"b = AppendBytesElem(b, *m.Blob, 3)",
-		"b = AppendBytesElem(b, EncodeTimestamp(*m.SeenAt), 4)",
-		"b = AppendBytesElem(b, EncodeDuration(*m.Wait), 5)",
+		"b = AppendInt64FieldOpt(b, value, 1)",
+		"b = AppendInt32Elem(b, int32(*value), 2)",
+		"b = AppendBytesElem(b, *value, 3)",
+		"b = AppendBytesElem(b, EncodeTimestamp(*value), 4)",
+		"b = AppendBytesElem(b, EncodeDuration(*value), 5)",
 	}
 	for _, check := range encodeChecks {
 		if !strings.Contains(encode, check) {
@@ -1586,6 +1586,148 @@ func TestBuildGoMuxFileRejectsWildcardMisuse(t *testing.T) {
 		_, err := buildGoMuxFile(file, map[string]ir.Message{}, nil, file.GoPackage, "")
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: error = %v, want containing %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func goUnvalidatedTestFile() (ir.File, map[string]ir.Message, map[string]bool) {
+	file := ir.File{
+		GoPackage: "example",
+		Messages: []ir.Message{
+			{Name: "Book", FullName: "example.Book", Fields: []ir.Field{{Name: "id", Kind: ir.KindString}}},
+			{Name: "Library", FullName: "example.Library", Fields: []ir.Field{{Name: "name", Kind: ir.KindString}}},
+		},
+		Services: []ir.Service{{
+			Name: "LibraryService",
+			Methods: []ir.Method{
+				{Name: "PostLibraryBook_CheckedV1", InputFullName: "example.Book", OutputFullName: "example.Library"},
+				{Name: "PostLibraryBook_UncheckedV1", InputFullName: "example.Book", OutputFullName: "example.Library", GoUnvalidated: true},
+				{Name: "PostLibraryBook_UncheckedEmptyV1", InputFullName: "example.Book", OutputFullName: "cp.Empty", GoUnvalidated: true},
+				{Name: "PostLibraryBook_CustomV1", InputFullName: "example.Book", OutputFullName: "cp.Empty", GoCustom: true},
+				{Name: "PostLibraryBook_CustomUncheckedV1", InputFullName: "example.Book", OutputFullName: "cp.Empty", GoCustom: true, GoUnvalidated: true},
+				{Name: "PostLibraryBook_BulkV1", InputFullName: "example.Book", OutputFullName: "example.Library", IsStreamingClient: true},
+				{Name: "PostLibraryBook_BulkUncheckedV1", InputFullName: "example.Book", OutputFullName: "example.Library", IsStreamingClient: true, GoUnvalidated: true},
+				{Name: "PostLibraryBook_LookupV1", InputFullName: "example.Book", OutputFullName: "example.Library", IsStreamingClient: true, IsStreamingServer: true},
+				{Name: "PostLibraryBook_LookupUncheckedV1", InputFullName: "example.Book", OutputFullName: "example.Library", IsStreamingClient: true, IsStreamingServer: true, GoUnvalidated: true},
+				{Name: "PostLibraryBook_FeedV1", InputFullName: "example.Book", OutputFullName: "example.Library", IsStreamingServer: true},
+				{Name: "PostLibraryBook_FeedUncheckedV1", InputFullName: "example.Book", OutputFullName: "example.Library", IsStreamingServer: true, GoUnvalidated: true},
+			},
+		}},
+	}
+	msgIndex := map[string]ir.Message{}
+	for _, msg := range file.Messages {
+		msgIndex[msg.FullName] = msg
+	}
+	return file, msgIndex, map[string]bool{"example.Book": true, "example.Library": true}
+}
+
+func TestBuildGoMuxFileGoUnvalidatedSkipsRequestValidation(t *testing.T) {
+	file, msgIndex, validateNeeds := goUnvalidatedTestFile()
+
+	mux, err := buildGoMuxFile(file, msgIndex, validateNeeds, file.GoPackage, "")
+	if err != nil {
+		t.Fatalf("buildGoMuxFile: %v", err)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "mux.gen.go", mux, parser.AllErrors); err != nil {
+		t.Fatalf("expected generated mux source to parse: %v\n%s", err, mux)
+	}
+
+	tests := []struct {
+		handler  string
+		call     string
+		validate bool
+	}{
+		{handler: "PostLibraryBookCheckedV1", call: "res, err := h.PostLibraryBookCheckedV1(authCtx, req)", validate: true},
+		{handler: "PostLibraryBookUncheckedV1", call: "res, err := h.PostLibraryBookUncheckedV1(authCtx, req)"},
+		{handler: "PostLibraryBookUncheckedEmptyV1", call: "err = h.PostLibraryBookUncheckedEmptyV1(authCtx, req)"},
+		{handler: "PostLibraryBookCustomV1", call: "err = h.PostLibraryBookCustomV1(authCtx, req, r, w)", validate: true},
+		{handler: "PostLibraryBookCustomUncheckedV1", call: "err = h.PostLibraryBookCustomUncheckedV1(authCtx, req, r, w)"},
+		{handler: "PostLibraryBookBulkV1", call: "res, err := h.PostLibraryBookBulkV1(authCtx, seq)", validate: true},
+		{handler: "PostLibraryBookBulkUncheckedV1", call: "res, err := h.PostLibraryBookBulkUncheckedV1(authCtx, seq)"},
+		{handler: "PostLibraryBookLookupV1", call: "respSeq := h.PostLibraryBookLookupV1(authCtx, reqSeq)", validate: true},
+		{handler: "PostLibraryBookLookupUncheckedV1", call: "respSeq := h.PostLibraryBookLookupUncheckedV1(authCtx, reqSeq)"},
+		{handler: "PostLibraryBookFeedV1", call: "seq := h.PostLibraryBookFeedV1(authCtx, req)", validate: true},
+		{handler: "PostLibraryBookFeedUncheckedV1", call: "seq := h.PostLibraryBookFeedUncheckedV1(authCtx, req)"},
+	}
+	for _, tc := range tests {
+		body := generatedSection(t, mux, "postAuthHandler"+tc.handler+" := func(", "m.HandleFunc(")
+		if !strings.Contains(body, tc.call) {
+			t.Fatalf("%s: expected handler body to contain %q, got:\n%s", tc.handler, tc.call, body)
+		}
+		if !strings.Contains(body, "DecodeBook") {
+			t.Fatalf("%s: expected handler body to decode the request, got:\n%s", tc.handler, body)
+		}
+		if got := strings.Contains(body, "req.Validate()"); got != tc.validate {
+			t.Fatalf("%s: req.Validate() present = %v, want %v, got:\n%s", tc.handler, got, tc.validate, body)
+		}
+	}
+}
+
+func TestBuildGoClientFileGoUnvalidatedSkipsRequestValidation(t *testing.T) {
+	file, msgIndex, _ := goUnvalidatedTestFile()
+
+	client, err := buildGoClientFile(file, msgIndex, file.GoPackage, "")
+	if err != nil {
+		t.Fatalf("buildGoClientFile: %v", err)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "client.gen.go", client, parser.AllErrors); err != nil {
+		t.Fatalf("expected generated client source to parse: %v\n%s", err, client)
+	}
+
+	tests := []struct {
+		method   string
+		encode   string
+		validate bool
+	}{
+		{method: "PostLibraryBookCheckedV1", encode: "bytes.NewReader(req.Encode())", validate: true},
+		{method: "PostLibraryBookUncheckedV1", encode: "bytes.NewReader(req.encodeUnchecked())"},
+		{method: "PostLibraryBookUncheckedEmptyV1", encode: "bytes.NewReader(req.encodeUnchecked())"},
+		{method: "PostLibraryBookCustomV1", encode: "bytes.NewReader(req.Encode())", validate: true},
+		{method: "PostLibraryBookCustomUncheckedV1", encode: "bytes.NewReader(req.encodeUnchecked())"},
+		{method: "PostLibraryBookBulkV1", encode: "writeGoCapiClientStream(reqs)"},
+		{method: "PostLibraryBookBulkUncheckedV1", encode: "writeGoCapiClientStreamUnchecked(reqs)"},
+		{method: "PostLibraryBookLookupV1", encode: "writeGoCapiClientStream(reqs)"},
+		{method: "PostLibraryBookLookupUncheckedV1", encode: "writeGoCapiClientStreamUnchecked(reqs)"},
+		{method: "PostLibraryBookFeedV1", encode: "bytes.NewReader(req.Encode())", validate: true},
+		{method: "PostLibraryBookFeedUncheckedV1", encode: "bytes.NewReader(req.encodeUnchecked())"},
+	}
+	for _, tc := range tests {
+		body := generatedSection(t, client, "func (c *LibraryCapi) "+tc.method+"(", "\n}\n")
+		if !strings.Contains(body, tc.encode) {
+			t.Fatalf("%s: expected client method to contain %q, got:\n%s", tc.method, tc.encode, body)
+		}
+		if got := strings.Contains(body, "req.Validate()"); got != tc.validate {
+			t.Fatalf("%s: req.Validate() present = %v, want %v, got:\n%s", tc.method, got, tc.validate, body)
+		}
+		if !tc.validate && strings.Contains(body, "Encode()") {
+			t.Fatalf("%s: expected no validating encode, got:\n%s", tc.method, body)
+		}
+	}
+
+	checked := generatedSection(t, client, "func writeGoCapiClientStream[", "\n}\n")
+	if !strings.Contains(checked, "encodeChecked(item)") {
+		t.Fatalf("expected the checked stream writer to validate each item, got:\n%s", checked)
+	}
+	unchecked := generatedSection(t, client, "func writeGoCapiClientStreamUnchecked[", "\n}\n")
+	if !strings.Contains(unchecked, "item.encodeUnchecked()") || strings.Contains(unchecked, "encodeChecked(") || strings.Contains(unchecked, "Validate()") {
+		t.Fatalf("expected the unchecked stream writer to encode without validation, got:\n%s", unchecked)
+	}
+}
+
+func TestBuildGoClientFileOmitsUncheckedStreamWriterWithoutGoUnvalidated(t *testing.T) {
+	file, msgIndex, _ := goUnvalidatedTestFile()
+	methods := file.Services[0].Methods
+	for i := range methods {
+		methods[i].GoUnvalidated = false
+	}
+
+	client, err := buildGoClientFile(file, msgIndex, file.GoPackage, "")
+	if err != nil {
+		t.Fatalf("buildGoClientFile: %v", err)
+	}
+	for _, absent := range []string{"writeGoCapiClientStreamUnchecked", "encodeUnchecked"} {
+		if strings.Contains(client, absent) {
+			t.Fatalf("expected generated client without cp.go_unvalidated to omit %q, got:\n%s", absent, client)
 		}
 	}
 }
