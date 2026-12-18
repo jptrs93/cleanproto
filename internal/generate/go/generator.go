@@ -4061,10 +4061,14 @@ const (
 func decodeBody[T any](r *http.Request, decode func([]byte) (*T, error)) (*T, error) {
 	b, err := io.ReadAll(r.Body)
 	if err != nil {
-		return nil, err
+		return nil, badRequestBody(err)
 	}
-	return decodeRequestPayload(r, b, decode) //cp:json
-	return decode(b) //cp:jsonno
+	req, err := decodeRequestPayload(r, b, decode) //cp:json
+	req, err := decode(b) //cp:jsonno
+	if err != nil {
+		return nil, badRequestBody(err)
+	}
+	return req, nil
 }
 
 func decodeWithMaxBodySize[T any](r *http.Request, maxRequestBodySize int, decode func([]byte) (*T, error)) (*T, error) {
@@ -4074,13 +4078,27 @@ func decodeWithMaxBodySize[T any](r *http.Request, maxRequestBodySize int, decod
 	limit := int64(maxRequestBodySize)
 	b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, badRequestBody(err)
 	}
 	if int64(len(b)) > limit {
 		return nil, ApiErr{DisplayErr: "Request body too large", InternalErr: "request body exceeds max size", Code: http.StatusRequestEntityTooLarge}
 	}
-	return decodeRequestPayload(r, b, decode) //cp:json
-	return decode(b) //cp:jsonno
+	req, err := decodeRequestPayload(r, b, decode) //cp:json
+	req, err := decode(b) //cp:jsonno
+	if err != nil {
+		return nil, badRequestBody(err)
+	}
+	return req, nil
+}
+
+// badRequestBody reports a body that could not be read or decoded as a 400: a
+// truncated or malformed body is the client's doing, not an unhandled fault.
+// Errors that already carry a status, such as validation failures, pass through.
+func badRequestBody(err error) error {
+	if resolveApiErr(err).Code != http.StatusInternalServerError {
+		return err
+	}
+	return ApiErr{DisplayErr: "Malformed request body", InternalErr: err.Error(), Code: http.StatusBadRequest}
 }
  //cp:json
 // decodeRequestPayload unmarshals b as JSON when the request declared a JSON //cp:json
